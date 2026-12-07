@@ -3,7 +3,7 @@
 set -e
 
 COMPOSE_FILE="docker-compose.yml"
-COMPOSE_CMD="docker-compose -f $COMPOSE_FILE"
+COMPOSE_CMD="docker compose -f $COMPOSE_FILE"
 
 # Colors
 GREEN='\033[0;32m'
@@ -29,9 +29,8 @@ case "${1:-help}" in
         $COMPOSE_CMD up -d
         echo -e "${GREEN}✅ Servicios iniciados!${NC}\n"
         echo -e "${BLUE}URLs disponibles:${NC}"
-        echo "  🎨 Frontend: http://localhost:8080"
-        echo "  🚀 API: http://localhost:8005"
-        echo "  📚 API Docs: http://localhost:8005/docs"
+        echo "  (no ports are published; the site is served through Caddy - see deploy.sh)"
+        echo "  🩺 Check: $0 test"
         ;;
 
     stop)
@@ -70,33 +69,33 @@ case "${1:-help}" in
 
     shell-api)
         echo -e "${YELLOW}🔧 Entrando a contenedor API...${NC}\n"
-        $COMPOSE_CMD exec api /bin/bash
+        $COMPOSE_CMD exec api /bin/sh
         ;;
 
     shell-frontend)
         echo -e "${YELLOW}🔧 Entrando a contenedor Frontend...${NC}\n"
-        $COMPOSE_CMD exec frontend /bin/sh
+        $COMPOSE_CMD exec web /bin/sh
         ;;
 
     test)
         echo -e "${YELLOW}🧪 Testeando servicios...${NC}\n"
         
         echo -n "Probando API health... "
-        if curl -s http://localhost:8005/health > /dev/null; then
+        if $COMPOSE_CMD exec -T api python -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/health')" > /dev/null 2>&1; then
             echo -e "${GREEN}✅${NC}"
         else
             echo -e "${RED}❌${NC}"
         fi
         
         echo -n "Probando API games... "
-        if curl -s http://localhost:8005/api/games > /dev/null; then
+        if $COMPOSE_CMD exec -T api python -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/api/games')" > /dev/null 2>&1; then
             echo -e "${GREEN}✅${NC}"
         else
             echo -e "${RED}❌${NC}"
         fi
         
         echo -n "Probando Frontend... "
-        if curl -s http://localhost:8080 > /dev/null; then
+        if $COMPOSE_CMD exec -T web wget -q -O /dev/null http://127.0.0.1:3000/health > /dev/null 2>&1; then
             echo -e "${GREEN}✅${NC}"
         else
             echo -e "${RED}❌${NC}"
@@ -120,9 +119,9 @@ case "${1:-help}" in
         echo -e "${GREEN}  help${NC}            - Mostrar esta ayuda\n"
         
         echo -e "${BLUE}Ejemplos:${NC}"
-        echo "  ./manage.sh start"
-        echo "  ./manage.sh logs api"
-        echo "  ./manage.sh status"
-        echo "  ./manage.sh test"
+        echo "  ./tcg_container_manager.sh start"
+        echo "  ./tcg_container_manager.sh logs api"
+        echo "  ./tcg_container_manager.sh status"
+        echo "  ./tcg_container_manager.sh test"
         ;;
 esac

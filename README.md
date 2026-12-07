@@ -106,49 +106,40 @@
 ### Prerequisites
 
 - **Docker** 20.10+
-- **Docker Compose** 1.29+
+- **Docker Compose** v2 (`docker compose`)
 - **Bash** or compatible shell
 - **4GB RAM** (minimum)
 
 ### Installation
 
-#### Option 1: Quick Start (Recommended)
+#### Option 1: Public deploy behind Caddy (one command)
 
+Requires an existing Caddy container serving your domains (default name `stocky-caddy-1`) and a DNS A record for the new domain.
 ```bash
-# 1. Clone and navigate to project
-git clone <repository-url>
-cd API\ TCG/tcg_docker/
-
-# 2. Make script executable
-chmod +x manage.sh
-
-# 3. Start all services
-./manage.sh start
-
-# 4. Verify everything works
-./manage.sh test
+./deploy.sh tcg.example.com
 ```
+The script:
+1. Builds and starts the API and the web container.
+2. Connects Caddy to the `tcgapi_default` network.
+3. Appends a site block to your Caddyfile (after taking a backup).
+4. Validates the Caddyfile and reloads Caddy.
 
-#### Option 2: Manual Docker Commands
+#### Option 2: Local only
 
 ```bash
-# Build images
-docker-compose build
-
-# Start containers
-docker-compose up -d
-
-# Check status
-docker-compose ps
+docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build
+./tcg_container_manager.sh test
 ```
 
 ### Accessing the Application
 
-| Service | URL | Port |
+| Service | Public (Caddy) | Local |
 |---------|-----|------|
-| **Frontend** | http://localhost:32785 | 32785 |
-| **API** | http://localhost:32784 | 32784 |
-| **API Docs** | http://localhost:32784/docs | 32784 |
+| **Frontend** | https://tcg.example.com/tcg/ | http://localhost:3000/tcg/ |
+| **API** | https://tcg.example.com/tcg/api/ | http://localhost:3000/tcg/api/ |
+| **API Docs** | https://tcg.example.com/tcg/api/docs | http://localhost:3000/tcg/api/docs |
+
+No container publishes a port to the host. The web container's nginx serves the UI and proxies `/tcg/api/` to the API.
 
 <sup>[⬆ Back to Top](#-table-of-contents)</sup>
 
@@ -158,44 +149,44 @@ docker-compose ps
 
 ```bash
 # View all commands
-./manage.sh help
+./tcg_container_manager.sh help
 
 # Start services
-./manage.sh start
+./tcg_container_manager.sh start
 
 # Stop services
-./manage.sh stop
+./tcg_container_manager.sh stop
 
 # Restart services
-./manage.sh restart
+./tcg_container_manager.sh restart
 
 # View logs (all services)
-./manage.sh logs
+./tcg_container_manager.sh logs
 
 # View specific service logs
-./manage.sh logs api
-./manage.sh logs frontend
+./tcg_container_manager.sh logs api
+./tcg_container_manager.sh logs web
 
 # Live log streaming
-./manage.sh logs api -f
+./tcg_container_manager.sh logs api -f
 
 # Check service status
-./manage.sh status
+./tcg_container_manager.sh status
 
 # Run health checks
-./manage.sh test
+./tcg_container_manager.sh test
 
 # Rebuild Docker images
-./manage.sh build
+./tcg_container_manager.sh build
 
 # Access API shell
-./manage.sh shell-api
+./tcg_container_manager.sh shell-api
 
 # Access Frontend shell
-./manage.sh shell-frontend
+./tcg_container_manager.sh shell-frontend
 
 # Complete cleanup
-./manage.sh clean
+./tcg_container_manager.sh clean
 ```
 
 <sup>[⬆ Back to Top](#-table-of-contents)</sup>
@@ -206,7 +197,7 @@ docker-compose ps
 
 ### Base URL
 ```
-http://localhost:32784/api
+http://localhost:3000/tcg/api
 ```
 
 ### Authentication
@@ -350,7 +341,7 @@ Check API service health.
 
 ### Interactive API Documentation
 
-Visit **http://localhost:32784/docs** for interactive Swagger documentation where you can:
+Visit **http://localhost:3000/tcg/api/docs** for interactive Swagger documentation where you can:
 - Test all endpoints directly
 - View detailed parameter information
 - See response schemas
@@ -429,36 +420,18 @@ API TCG/
 
 ### Environment Variables
 
-#### Frontend (docker-compose.yml)
-```yaml
-environment:
-  - REACT_APP_API_URL=/api          # API endpoint
-```
+| Variable | Default | Meaning |
+|---|---|---|
+| `REQUESTS_PER_MINUTE` | `300` | API requests per client IP per minute (autocomplete is debounced, so normal use stays far below) |
 
-#### Backend
-No environment variables required (uses local SQLite database).
-
-### Port Configuration
-
-Edit `docker-compose.yml` to change ports:
-
-```yaml
-services:
-  api:
-    ports:
-      - "3000:8000"                  # API on port 3000
-
-  frontend:
-    ports:
-      - "3001:80"                    # Frontend on port 3001
-```
+The frontend is built with `PUBLIC_URL=/tcg` and calls `${PUBLIC_URL}/api`.
 
 ### Database
 
 The application uses SQLite (`tcg_unified.db`) which:
 - Contains card data for 4+ TCG games
-- Is mounted as read-only for data integrity
-- Supports queries for 15,000+ cards
+- Is opened **read-only** (`mode=ro&immutable=1`), and the API container's filesystem is read-only too
+- Holds ~141,000 cards (Magic 106k, Pokémon 19k, Yu-Gi-Oh! 14k, One Piece 2k)
 - Includes indexed lookups for fast search
 
 <sup>[⬆ Back to Top](#-table-of-contents)</sup>
@@ -479,7 +452,7 @@ The application uses SQLite (`tcg_unified.db`) which:
 
 ```bash
 # Connect to database
-./manage.sh shell-api
+./tcg_container_manager.sh shell-api
 
 # Check table sizes
 sqlite3 tcg_unified.db "SELECT name, COUNT(*) as count FROM cards GROUP BY game;"

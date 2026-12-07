@@ -1,4 +1,22 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
+
+// Local placeholder (an inline SVG). The old fallback pointed at a placeholder-image
+// service that no longer exists; its failure re-triggered onError forever.
+const placeholderImage = (name, w, h) => {
+  const label = String(name || 'No image').slice(0, 40)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const svg =
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">` +
+    `<rect width="100%" height="100%" fill="#1f2937"/>` +
+    `<text x="50%" y="50%" fill="#9ca3af" font-family="sans-serif" font-size="${Math.max(8, Math.round(w / 12))}" ` +
+    `text-anchor="middle" dominant-baseline="middle">${label}</text></svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+};
+
+const imageFallback = (name, w, h) => (e) => {
+  e.currentTarget.onerror = null; // never loop
+  e.currentTarget.src = placeholderImage(name, w, h);
+};
 
 function TCGSearch() {
   const [searchQuery, setSearchQuery] = useState('');
@@ -11,19 +29,19 @@ function TCGSearch() {
   const [showSuggestions, setShowSuggestions] = useState(false);
   const [hasSearched, setHasSearched] = useState(false);
 
-  const getApiUrl = () => {
-    const hostname = window.location.hostname;
-    const pathname = window.location.pathname;
+  const [error, setError] = useState('');
+  const autocompleteTimer = useRef(null);
+  const autocompleteId = useRef(0);
 
-    if (hostname !== 'localhost' && hostname !== '127.0.0.1') {
-      if (pathname.startsWith('/tcg')) {
-        return '/tcg/api';
-      }
-    }
-    return '/api';
+  // The app is built with PUBLIC_URL=/tcg, so the API is at /tcg/api (and /api in `npm start`).
+  const API_URL = `${process.env.PUBLIC_URL || ''}/api`;
+
+  const getJson = async (url) => {
+    const response = await fetch(url);
+    if (response.status === 429) throw new Error('Too many requests. Wait a moment and try again.');
+    if (!response.ok) throw new Error(`Server error (${response.status})`);
+    return response.json();
   };
-
-  const API_URL = getApiUrl();
 
   useEffect(() => {
     fetchGames();
@@ -31,39 +49,48 @@ function TCGSearch() {
 
   const fetchGames = async () => {
     try {
-      const response = await fetch(`${API_URL}/games`);
-      const data = await response.json();
+      const data = await getJson(`${API_URL}/games`);
       setGames(data.games || []);
     } catch (e) {
       console.error('❌ Error fetching games:', e);
     }
   };
 
-  const handleSearchChange = async (value) => {
+  // Autocomplete is debounced (one request after the user pauses typing) and only the
+  // latest response is shown, so fast typing can't display suggestions for an old query.
+  const handleSearchChange = (value) => {
     setSearchQuery(value);
-    if (value.length < 1) {
+    clearTimeout(autocompleteTimer.current);
+    const id = ++autocompleteId.current;
+    if (value.trim().length < 1) {
       setSuggestions([]);
       setShowSuggestions(false);
       return;
     }
+    autocompleteTimer.current = setTimeout(async () => {
+      try {
+        const params = new URLSearchParams();
+        params.append('q', value.slice(0, 100));
+        params.append('limit', '10');
+        if (selectedGame) params.append('game', selectedGame);
 
-    try {
-      const params = new URLSearchParams();
-      params.append('q', value);
-      params.append('limit', '10');
-      if (selectedGame) params.append('game', selectedGame);
-
-      const response = await fetch(`${API_URL}/autocomplete?${params}`);
-      const data = await response.json();
-      setSuggestions(data.suggestions || []);
-      setShowSuggestions(true);
-    } catch (e) {
-      console.error('❌ Autocomplete error:', e);
-    }
+        const data = await getJson(`${API_URL}/autocomplete?${params}`);
+        if (id !== autocompleteId.current) return;
+        setSuggestions(data.suggestions || []);
+        setShowSuggestions(true);
+      } catch (e) {
+        console.error('Autocomplete error:', e);
+      }
+    }, 250);
   };
+
+  useEffect(() => () => clearTimeout(autocompleteTimer.current), []);
 
   const handleSearch = async (query = searchQuery) => {
     if (!query.trim()) return;
+    clearTimeout(autocompleteTimer.current);
+    autocompleteId.current += 1;  // drop any in-flight suggestions
+    setError('');
     setLoading(true);
     setHasSearched(true);
     setSelectedCard(null);
@@ -71,13 +98,12 @@ function TCGSearch() {
 
     try {
       const params = new URLSearchParams();
-      params.append('q', query);
+      params.append('q', query.slice(0, 100));
       params.append('limit', '50');
       if (selectedGame) params.append('game', selectedGame);
 
-      const response = await fetch(`${API_URL}/search?${params}`);
-      const data = await response.json();
-      
+      const data = await getJson(`${API_URL}/search?${params}`);
+
       const results = data.cards || [];
       setSearchResults(results);
       setShowSuggestions(false);
@@ -86,7 +112,8 @@ function TCGSearch() {
         setSelectedCard(results[0]);
       }
     } catch (e) {
-      console.error('❌ Search error:', e);
+      setSearchResults([]);
+      setError(e.message || 'Search failed');
     } finally {
       setLoading(false);
     }
@@ -170,6 +197,10 @@ function TCGSearch() {
           </div>
         </div>
 
+        {error && (
+          <div style={{ color: '#ff6b6b', textAlign: 'center', margin: '12px 0', fontWeight: 600 }}>{error}</div>
+        )}
+
         <div className="tcg-content">
           <div className="tcg-main-content">
             {!hasSearched ? (
@@ -184,13 +215,9 @@ function TCGSearch() {
               <div className="tcg-card-main">
                 <div className="tcg-card-image">
                   <img
-                    src={selectedCard.image_url}
+                    src={selectedCard.image_url || placeholderImage(selectedCard.name, 300, 400)}
                     alt={selectedCard.name}
-                    onError={(e) =>
-                      (e.target.src =
-                        'https://via.placeholder.com/300x400?text=' +
-                        encodeURIComponent(selectedCard.name))
-                    }
+                    onError={imageFallback(selectedCard.name, 300, 400)}
                   />
                 </div>
                 <div className="tcg-card-details">
@@ -254,14 +281,10 @@ function TCGSearch() {
                     onClick={() => setSelectedCard(card)}
                   >
                     <img
-                      src={card.image_url}
+                      src={card.image_url || placeholderImage(card.name, 55, 75)}
                       alt=""
                       className="tcg-result-image"
-                      onError={(e) =>
-                        (e.target.src =
-                          'https://via.placeholder.com/55x75?text=' +
-                          encodeURIComponent(card.name))
-                      }
+                      onError={imageFallback(card.name, 55, 75)}
                     />
                     <div className="tcg-result-info">
                       <div className="tcg-result-name">{card.name}</div>

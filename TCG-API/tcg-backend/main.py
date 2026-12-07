@@ -4,31 +4,66 @@ Trading Card Game API
 Búsqueda y filtrado de cartas de One Piece, Yu-Gi-Oh, Pokémon y Magic
 """
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from typing import Optional, List
+import os
 import sqlite3
-import json
+import threading
+import time
+from collections import defaultdict, deque
 from pathlib import Path
 
 app = FastAPI(
     title="Trading Card API",
     description="API para buscar cartas de TCG",
-    version="1.0.0"
+    version="1.0.0",
+    # Docs live under /api so they're reachable through the proxy: /tcg/api/docs
+    docs_url="/api/docs",
+    redoc_url=None,
+    openapi_url="/api/openapi.json",
 )
 
-# CORS para que el frontend pueda llamar desde cualquier lado
+# Public, read-only API: any site may call it, but without cookies/credentials
+# (allow_origins="*" together with allow_credentials=True is unsafe and is rejected by browsers).
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
+    allow_credentials=False,
+    allow_methods=["GET"],
     allow_headers=["*"],
 )
 
+# Per-IP rate limit (autocomplete fires while typing, so this is generous)
+REQUESTS_PER_MINUTE = int(os.getenv("REQUESTS_PER_MINUTE", "300"))
+_hits = defaultdict(deque)
+_hits_lock = threading.Lock()
+
+
+@app.middleware("http")
+async def rate_limit_and_headers(request: Request, call_next):
+    if request.url.path not in ("/health", "/api/health"):
+        ip = request.client.host if request.client else "unknown"
+        now = time.monotonic()
+        with _hits_lock:
+            q = _hits[ip]
+            while q and now - q[0] > 60:
+                q.popleft()
+            if len(q) >= REQUESTS_PER_MINUTE:
+                return JSONResponse({"detail": "Too many requests, slow down"}, status_code=429)
+            q.append(now)
+            if len(_hits) > 10000:
+                for k in [k for k, v in _hits.items() if not v]:
+                    del _hits[k]
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
 # Ruta de la base de datos
-DB_PATH = Path("tcg_unified.db")
+DB_PATH = Path(os.getenv("DB_PATH", "tcg_unified.db")).resolve()
 
 # ==================== MODELS ====================
 
@@ -60,10 +95,17 @@ class GameStats(BaseModel):
 # ==================== DATABASE HELPERS ====================
 
 def get_db_connection():
-    """Conectar a base de datos"""
-    conn = sqlite3.connect(str(DB_PATH))
+    """Read-only connection: the API can never modify the card database.
+    immutable=1 tells SQLite the file never changes (no locking, faster reads)."""
+    conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro&immutable=1", uri=True)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def like_contains(term: str) -> str:
+    """Escape LIKE wildcards so '%' or '_' typed by a user are searched literally."""
+    escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
 
 def row_to_card(row) -> Card:
     """Convertir fila de SQLite a objeto Card"""
@@ -88,12 +130,13 @@ def row_to_card(row) -> Card:
 # ==================== ENDPOINTS ====================
 
 @app.get("/health")
-async def health():
+@app.get("/api/health")
+def health():
     """Health check"""
     return {"status": "healthy"}
 
 @app.get("/api/games")
-async def get_games():
+def get_games():
     """Obtener lista de juegos disponibles"""
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -111,7 +154,7 @@ async def get_games():
     }
 
 @app.get("/api/stats")
-async def get_stats():
+def get_stats():
     """Obtener estadísticas de cartas por juego"""
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -135,14 +178,14 @@ async def get_stats():
     
     return {
         "total_cards": total,
-        "by_game": [s.dict() for s in stats]
+        "by_game": [s.model_dump() for s in stats]
     }
 
 @app.get("/api/search")
-async def search_cards(
-    q: str = Query(..., min_length=1, description="Término de búsqueda"),
-    game: Optional[str] = Query(None, description="Filtrar por juego"),
-    rarity: Optional[str] = Query(None, description="Filtrar por rareza"),
+def search_cards(
+    q: str = Query(..., min_length=1, max_length=100, description="Término de búsqueda"),
+    game: Optional[str] = Query(None, max_length=50, description="Filtrar por juego"),
+    rarity: Optional[str] = Query(None, max_length=100, description="Filtrar por rareza"),
     limit: int = Query(20, ge=1, le=100, description="Límite de resultados"),
     offset: int = Query(0, ge=0, description="Offset para paginación")
 ):
@@ -157,8 +200,8 @@ async def search_cards(
     conn = get_db_connection()
     cursor = conn.cursor()
     
-    query = "SELECT * FROM cards WHERE name LIKE ?"
-    params = [f"%{q}%"]
+    query = "SELECT * FROM cards WHERE name LIKE ? ESCAPE '\\'"
+    params = [like_contains(q)]
     
     if game:
         query += " AND game = ?"
@@ -186,9 +229,9 @@ async def search_cards(
     return SearchResult(total=total, cards=cards)
 
 @app.get("/api/autocomplete")
-async def autocomplete(
-    q: str = Query(..., min_length=1, description="Término de búsqueda"),
-    game: Optional[str] = Query(None, description="Filtrar por juego"),
+def autocomplete(
+    q: str = Query(..., min_length=1, max_length=100, description="Término de búsqueda"),
+    game: Optional[str] = Query(None, max_length=50, description="Filtrar por juego"),
     limit: int = Query(10, ge=1, le=50, description="Máximo de sugerencias")
 ):
     """
@@ -203,8 +246,8 @@ async def autocomplete(
     conn = get_db_connection()
     cursor = conn.cursor()
     
-    query = "SELECT DISTINCT name FROM cards WHERE name LIKE ?"
-    params = [f"%{q}%"]
+    query = "SELECT DISTINCT name FROM cards WHERE name LIKE ? ESCAPE '\\'"
+    params = [like_contains(q)]
     
     if game:
         query += " AND game = ?"
@@ -224,7 +267,7 @@ async def autocomplete(
     }
 
 @app.get("/api/cards/{card_id}", response_model=Card)
-async def get_card(card_id: str):
+def get_card(card_id: str):
     """
     Obtener carta por ID
     
@@ -244,9 +287,9 @@ async def get_card(card_id: str):
     return row_to_card(row)
 
 @app.get("/api/cards/by-name/{name}", response_model=List[Card])
-async def get_cards_by_name(
+def get_cards_by_name(
     name: str,
-    game: Optional[str] = Query(None, description="Filtrar por juego"),
+    game: Optional[str] = Query(None, max_length=50, description="Filtrar por juego"),
     limit: int = Query(10, ge=1, le=100)
 ):
     """
@@ -258,8 +301,8 @@ async def get_cards_by_name(
     conn = get_db_connection()
     cursor = conn.cursor()
     
-    query = "SELECT * FROM cards WHERE name LIKE ?"
-    params = [f"%{name}%"]
+    query = "SELECT * FROM cards WHERE name LIKE ? ESCAPE '\\'"
+    params = [like_contains(name)]
     
     if game:
         query += " AND game = ?"
@@ -278,7 +321,7 @@ async def get_cards_by_name(
     return [row_to_card(row) for row in rows]
 
 @app.get("/api/rarities")
-async def get_rarities(game: Optional[str] = Query(None)):
+def get_rarities(game: Optional[str] = Query(None)):
     """
     Obtener lista de rarezas disponibles
     
@@ -308,7 +351,7 @@ async def get_rarities(game: Optional[str] = Query(None)):
     }
 
 @app.get("/api/filter")
-async def filter_cards(
+def filter_cards(
     game: Optional[str] = Query(None),
     rarity: Optional[str] = Query(None),
     min_price: Optional[float] = Query(None),
@@ -364,9 +407,9 @@ async def filter_cards(
         "total": total,
         "limit": limit,
         "offset": offset,
-        "cards": [c.dict() for c in cards]
+        "cards": [c.model_dump() for c in cards]
     }
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run(app, host="127.0.0.1", port=8000)

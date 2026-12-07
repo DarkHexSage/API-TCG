@@ -1,0 +1,10 @@
+.git
+**/node_modules
+**/build
+**/__pycache__
+db_standardizer/*.csv
+db_standardizer/*.tar.xz
+demonstration
+scripts
+*.md
+.env
